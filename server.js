@@ -4,18 +4,16 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Public demo account. This is the login the site is meant to use.
-const USERNAME = "developer";
-const PASSWORD = "developer";
+const DEVELOPER = "developer";
+const DEVELOPER_PASSWORD = "developer";
 const SESSION_MS = 8 * 60 * 60 * 1000;
 const MAX_BODY = 32_000;
+const ACTIVITY_LIMIT = 120;
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const picturePath = path.resolve(root, "picture.png");
 const signingKey = crypto.createHash("sha256").update("online-notes-demo-login").digest();
 
-// Render's free disk is wiped on sleep and redeploy. Notes live in a hosted
-// key-value store instead. NOTES_APP_KEY overrides the key when one is set.
 const notesAppKey = process.env.NOTES_APP_KEY || "jwsu44md";
 const notesChunkSize = 160;
 const notesStoreRoot = "https://keyvalue.immanuel.co/api/KeyVal";
@@ -25,6 +23,8 @@ const parsedPort = Number(portText);
 const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536
   ? parsedPort
   : 4173;
+
+const permissionKeys = ["entry", "records", "users", "permissions", "activity"];
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -68,16 +68,6 @@ function parseCookies(header) {
   return cookies;
 }
 
-function cookieValue(name, value, req) {
-  const secure = requestIsSecure(req) ? "; Secure" : "";
-  return `${name}=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`;
-}
-
-function clearCookie(name, req) {
-  const secure = requestIsSecure(req) ? "; Secure" : "";
-  return `${name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`;
-}
-
 function requestIsSecure(req) {
   if (req.socket?.encrypted) return true;
   const forwarded = req.headers["x-forwarded-proto"];
@@ -85,18 +75,33 @@ function requestIsSecure(req) {
   return typeof proto === "string" && proto.split(",")[0].trim().toLowerCase() === "https";
 }
 
-function signSession() {
-  const exp = String(Date.now() + SESSION_MS);
-  const sig = crypto.createHmac("sha256", signingKey).update(exp).digest("base64url");
-  return `${exp}.${sig}`;
+function cookieValue(name, value, req, maxAge) {
+  const secure = requestIsSecure(req) ? "; Secure" : "";
+  const age = maxAge == null ? "" : `; Max-Age=${maxAge}`;
+  return `${name}=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/${age}${secure}`;
 }
 
-function sessionValid(token) {
-  if (!token || !token.includes(".")) return false;
-  const [exp, sig] = token.split(".");
-  const expected = crypto.createHmac("sha256", signingKey).update(exp).digest("base64url");
+function clearCookie(name, req) {
+  return cookieValue(name, "", req, 0);
+}
+
+function signSession(username) {
+  const exp = String(Date.now() + SESSION_MS);
+  const body = `${username}.${exp}`;
+  const sig = crypto.createHmac("sha256", signingKey).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+function readSession(token) {
+  if (!token) return null;
+  const parts = String(token).split(".");
+  if (parts.length !== 3) return null;
+  const [username, exp, sig] = parts;
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(username)) return null;
+  const expected = crypto.createHmac("sha256", signingKey).update(`${username}.${exp}`).digest("base64url");
   const stamp = Number(exp);
-  return same(sig, expected) && Number.isFinite(stamp) && stamp > Date.now();
+  if (!same(sig, expected) || !Number.isFinite(stamp) || stamp <= Date.now()) return null;
+  return username;
 }
 
 function newCsrf() {
@@ -107,6 +112,83 @@ function csrfMatches(cookies, form) {
   const expected = cookies.otc;
   const given = form?.get("csrf")?.toString() ?? "";
   return Boolean(expected) && same(expected, given);
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("base64url");
+  const hash = crypto.scryptSync(password, salt, 32).toString("base64url");
+  return `scrypt$${salt}$${hash}`;
+}
+
+function passwordMatches(password, stored) {
+  const [kind, salt, hash] = String(stored ?? "").split("$");
+  if (kind !== "scrypt" || !salt || !hash) return false;
+  const actual = crypto.scryptSync(password, salt, 32).toString("base64url");
+  return same(actual, hash);
+}
+
+function validId(id) {
+  return /^[a-f0-9]{32}$/.test(id);
+}
+
+function validUsername(username) {
+  return /^[A-Za-z0-9_-]{1,32}$/.test(username) && username !== DEVELOPER;
+}
+
+function emptyState() {
+  return { notes: [], users: [], activity: [] };
+}
+
+function normalizeNotes(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => item && typeof item.id === "string" && typeof item.name === "string" && typeof item.note === "string")
+    .map((item) => ({ id: item.id, name: item.name, note: item.note }));
+}
+
+function normalizeUsers(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((user) => user && validUsername(user.username) && typeof user.passwordHash === "string")
+    .map((user) => ({
+      username: user.username,
+      passwordHash: user.passwordHash,
+      entry: Boolean(user.entry),
+      records: Boolean(user.records),
+      users: Boolean(user.users),
+      permissions: Boolean(user.permissions),
+      activity: Boolean(user.activity),
+    }));
+}
+
+function normalizeActivity(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => item && typeof item.at === "string" && typeof item.person === "string" && typeof item.device === "string" && typeof item.action === "string")
+    .slice(0, ACTIVITY_LIMIT)
+    .map((item) => ({ at: item.at, person: item.person, device: item.device, action: item.action }));
+}
+
+function developerAccount() {
+  return {
+    username: DEVELOPER,
+    entry: true,
+    records: true,
+    users: true,
+    permissions: true,
+    activity: true,
+  };
+}
+
+function can(user, key) {
+  if (!user) return false;
+  if (user.username === DEVELOPER) return true;
+  return Boolean(user[key]);
+}
+
+function accountFrom(state, username) {
+  if (username === DEVELOPER) return developerAccount();
+  return state.users.find((user) => user.username === username) ?? null;
 }
 
 let queue = Promise.resolve();
@@ -122,10 +204,17 @@ function notesStoreError(action, status) {
   return error;
 }
 
+async function storeFetch(url, options, attempt = 0) {
+  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(20000) });
+  if ((response.status === 503 || response.status === 429) && attempt < 2) {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return storeFetch(url, options, attempt + 1);
+  }
+  return response;
+}
+
 async function notesGet(name) {
-  const response = await fetch(`${notesStoreRoot}/GetValue/${notesAppKey}/${encodeURIComponent(name)}`, {
-    signal: AbortSignal.timeout(20000),
-  });
+  const response = await storeFetch(`${notesStoreRoot}/GetValue/${notesAppKey}/${encodeURIComponent(name)}`);
   if (!response.ok) throw notesStoreError("read", response.status);
   const text = await response.text();
   if (!text.trim()) return "";
@@ -134,25 +223,18 @@ async function notesGet(name) {
 }
 
 async function notesSet(name, value) {
-  if (value.length > notesChunkSize) throw new Error("notes chunk is too large");
-  const response = await fetch(
+  if (value.length === 0 || value.length > notesChunkSize) throw new Error("notes chunk is too large");
+  const response = await storeFetch(
     `${notesStoreRoot}/UpdateValue/${notesAppKey}/${encodeURIComponent(name)}/${value}`,
-    { method: "POST", signal: AbortSignal.timeout(20000) },
+    { method: "POST" },
   );
   const body = await response.text();
   if (!response.ok || body.trim() !== "true") throw notesStoreError("write", response.status);
 }
 
-function normalizeItems(parsed) {
-  if (!Array.isArray(parsed)) throw new Error("notes store returned an unexpected shape");
-  return parsed
-    .filter((item) => item && typeof item.id === "string" && typeof item.name === "string" && typeof item.note === "string")
-    .map((item) => ({ id: item.id, name: item.name, note: item.note }));
-}
-
-async function readItems() {
+async function readStoredJson() {
   const countText = await notesGet("notes-count");
-  if (!countText) return [];
+  if (!countText) return null;
   const count = Number(countText);
   if (!Number.isInteger(count) || count < 1 || count > 400) {
     throw new Error("notes store count is invalid");
@@ -163,25 +245,76 @@ async function readItems() {
     if (!part) throw new Error("notes store chunk is missing");
     encoded += part;
   }
-  return normalizeItems(JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")));
+  return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
 }
 
-async function writeItems(items) {
-  const encoded = Buffer.from(JSON.stringify(items), "utf8").toString("base64url");
+function stateFromStored(parsed) {
+  if (Array.isArray(parsed)) {
+    return { notes: normalizeNotes(parsed), users: [], activity: [] };
+  }
+  if (!parsed || typeof parsed !== "object") return emptyState();
+  return {
+    notes: normalizeNotes(parsed.notes),
+    users: normalizeUsers(parsed.users),
+    activity: normalizeActivity(parsed.activity),
+  };
+}
+
+async function readState() {
+  const parsed = await readStoredJson();
+  if (parsed == null) return emptyState();
+  return stateFromStored(parsed);
+}
+
+async function writeState(state) {
+  const encoded = Buffer.from(JSON.stringify({
+    notes: state.notes,
+    users: state.users,
+    activity: state.activity.slice(0, ACTIVITY_LIMIT),
+  }), "utf8").toString("base64url");
   const chunks = [];
   for (let index = 0; index < encoded.length; index += notesChunkSize) {
     chunks.push(encoded.slice(index, index + notesChunkSize));
   }
-  if (chunks.length === 0) chunks.push(Buffer.from("[]", "utf8").toString("base64url"));
-  if (chunks.length > 400) throw new Error("notes store is full");
+  if (chunks.length === 0 || chunks.length > 400) throw new Error("notes store is full");
   for (let index = 0; index < chunks.length; index += 1) {
     await notesSet(`notes-${index}`, chunks[index]);
   }
   await notesSet("notes-count", String(chunks.length));
 }
 
-function validId(id) {
-  return /^[a-f0-9]{32}$/.test(id);
+function deviceOf(req) {
+  const raw = req.headers["user-agent"];
+  const text = Array.isArray(raw) ? raw[0] : raw;
+  return clip(text || "unknown", 180) || "unknown";
+}
+
+function addActivity(state, person, device, action) {
+  state.activity.unshift({
+    at: new Date().toISOString(),
+    person: clip(person, 80) || "زائر",
+    device: clip(device, 180) || "unknown",
+    action: clip(action, 160),
+  });
+  if (state.activity.length > ACTIVITY_LIMIT) state.activity.length = ACTIVITY_LIMIT;
+}
+
+async function record(person, device, action) {
+  await locked(async () => {
+    const state = await readState();
+    addActivity(state, person, device, action);
+    await writeState(state);
+  });
+}
+
+function formatWhen(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return new Intl.DateTimeFormat("ar", {
+    timeZone: "Asia/Beirut",
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(date);
 }
 
 async function readBody(req) {
@@ -243,10 +376,24 @@ const styles = `
   @keyframes enter { from { opacity: 0; } to { opacity: 1; } }
   body.login-page {
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
     padding: 24px 16px;
     background: #e8edf3;
+  }
+  .site-name {
+    margin: 0;
+    padding: 16px 24px 0;
+    background: #fff;
+    font-size: 22px;
+    font-weight: 800;
+    color: #175cd3;
+  }
+  body.login-page .site-name {
+    padding: 0 0 12px;
+    background: transparent;
+    text-align: center;
   }
   .login-card {
     width: min(400px, 100%);
@@ -266,6 +413,7 @@ const styles = `
     color: #667085;
   }
   .login-card h1 { margin: 20px 0 18px; font-size: 28px; line-height: 1.3; font-weight: 700; }
+  .mast { background: #fff; border-bottom: 1px solid #e4e7ec; }
   .topbar {
     display: flex;
     direction: rtl;
@@ -273,12 +421,11 @@ const styles = `
     justify-content: space-between;
     gap: 16px;
     min-height: 64px;
-    padding: 12px 24px;
-    background: #fff;
-    border-bottom: 1px solid #e4e7ec;
+    padding: 8px 24px 12px;
   }
   .brand { min-width: 0; }
-  .topbar .brand-title { font-size: 18px; color: #101828; }
+  .nav { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .nav a { text-decoration: none; }
   .content {
     width: min(880px, calc(100% - 32px));
     margin: 24px auto 40px;
@@ -318,6 +465,9 @@ const styles = `
   }
   input:focus { outline: 2px solid #b2ddff; border-color: #84caff; }
   input.invalid { border-color: #f04438; background: #fffafa; }
+  .checks { display: flex; flex-direction: column; gap: 8px; margin: 0 0 16px; }
+  .check { display: flex; align-items: center; gap: 8px; font-weight: 600; color: #344054; }
+  .check input { width: 18px; height: 18px; }
   .btn {
     display: inline-flex;
     align-items: center;
@@ -331,6 +481,7 @@ const styles = `
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
+    text-decoration: none;
   }
   .btn-primary { background: #175cd3; color: #fff; }
   .btn-primary:hover { background: #1849a9; }
@@ -338,21 +489,22 @@ const styles = `
   .btn-ghost { background: #fff; color: #344054; border-color: #d0d5dd; }
   .btn-quiet { background: #fff; color: #175cd3; border-color: #b2ddff; }
   .btn-danger { background: #fff; color: #b42318; border-color: #fecdca; }
-  .error {
-    margin: 0;
+  .error, .ok {
+    margin: 0 0 12px;
     padding: 8px 10px;
-    color: #b42318;
-    background: #fef3f2;
-    border: 1px solid #fecdca;
     border-radius: 8px;
     font-weight: 600;
   }
+  .error { color: #b42318; background: #fef3f2; border: 1px solid #fecdca; }
+  .ok { color: #067647; background: #ecfdf3; border: 1px solid #abefc6; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; }
   th, td { padding: 12px 10px; text-align: right; vertical-align: middle; border-bottom: 1px solid #eaecf0; }
   th { font-size: 13px; font-weight: 700; color: #667085; background: #f9fafb; }
   td.actions { white-space: nowrap; }
   td.actions form { display: inline-block; margin-inline-start: 8px; }
+  td.device { max-width: 280px; word-break: break-word; color: #475467; font-size: 14px; }
+  .user-block { padding-top: 8px; margin-top: 8px; border-top: 1px solid #eaecf0; }
   @media (prefers-reduced-motion: reduce) {
     .login-card, .app-shell { animation: none; }
   }
@@ -362,20 +514,145 @@ function hidden(csrf) {
   return `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">`;
 }
 
-function loginPage(csrf, wrongPassword, username) {
-  const error = wrongPassword
-    ? `<p class="error" role="alert">كلمة المرور غير صحيحة</p>`
-    : "";
-  const passwordClass = wrongPassword ? "invalid" : "";
+function messageBlock(kind, text) {
+  if (!text) return "";
+  return `<p class="${kind}">${escapeHtml(text)}</p>`;
+}
+
+function documentPage(title, bodyClass, inner) {
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>تسجيل الدخول</title>
+  <title>${escapeHtml(title)}</title>
   ${styles}
 </head>
-<body class="login-page">
+<body class="${bodyClass}">
+  ${inner}
+</body>
+</html>`;
+}
+
+function brand() {
+  return `<div class="brand">
+    <p class="brand-title">الموقع شغال</p>
+    <p class="brand-en">The site is online.</p>
+  </div>`;
+}
+
+function nav(user, csrf) {
+  const links = [
+    can(user, "entry") ? `<a class="btn btn-ghost" href="/entry">إدخال البيانات</a>` : "",
+    can(user, "records") ? `<a class="btn btn-ghost" href="/records">السجلات</a>` : "",
+    can(user, "users") ? `<a class="btn btn-ghost" href="/users">المستخدمون</a>` : "",
+    can(user, "permissions") ? `<a class="btn btn-ghost" href="/permissions">الصلاحيات</a>` : "",
+    can(user, "activity") ? `<a class="btn btn-ghost" href="/activity">سجل النشاط</a>` : "",
+  ].join("");
+  return `<div class="nav">
+    ${links}
+    <form method="post" action="/logout">
+      ${hidden(csrf)}
+      <button class="btn btn-ghost" type="submit">تسجيل الخروج</button>
+    </form>
+  </div>`;
+}
+
+function appPage(title, user, csrf, main) {
+  return documentPage(title, "app-page", `
+  <div class="app-shell">
+    <header class="mast">
+      <p class="site-name">Hassan Awwad</p>
+      <div class="topbar">
+        ${brand()}
+        ${nav(user, csrf)}
+      </div>
+    </header>
+    <main class="content">
+      <section class="card banner-card">
+        <img class="banner" src="/picture.png" alt="">
+      </section>
+      ${main}
+    </main>
+  </div>`);
+}
+
+function dataRows(notes, actions) {
+  if (notes.length === 0) {
+    const columns = actions ? 3 : 2;
+    return `<tr><td colspan="${columns}">لا توجد بيانات بعد</td></tr>`;
+  }
+  return notes.map((item) => `<tr>
+    <td>${escapeHtml(item.name)}</td>
+    <td>${escapeHtml(item.note)}</td>
+    ${actions ? `<td class="actions">${actions(item)}</td>` : ""}
+  </tr>`).join("");
+}
+
+function dataTable(notes, actions) {
+  return `<div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>الاسم</th>
+          <th>الملاحظة</th>
+          ${actions ? "<th>إجراءات</th>" : ""}
+        </tr>
+      </thead>
+      <tbody>${dataRows(notes, actions)}</tbody>
+    </table>
+  </div>`;
+}
+
+function entryForm(csrf, next, name, note, nameError, id = "") {
+  return `<form method="post" action="/save" accept-charset="utf-8">
+    ${hidden(csrf)}
+    <input type="hidden" name="next" value="${escapeHtml(next)}">
+    <input type="hidden" name="id" value="${escapeHtml(id)}">
+    <div class="field">
+      <label for="name">الاسم</label>
+      <input id="name" name="name" type="text" maxlength="120" value="${escapeHtml(name)}">
+      ${nameError ? `<p class="error">${escapeHtml(nameError)}</p>` : ""}
+    </div>
+    <div class="field">
+      <label for="note">الملاحظة</label>
+      <input id="note" name="note" type="text" maxlength="500" value="${escapeHtml(note)}">
+    </div>
+    <button class="btn btn-primary" type="submit">حفظ</button>
+  </form>`;
+}
+
+function publicPage(csrf, notes, name, note, nameError, saved, warn) {
+  return documentPage("البيانات", "app-page", `
+  <div class="app-shell">
+    <header class="mast">
+      <p class="site-name">Hassan Awwad</p>
+      <div class="topbar">
+        ${brand()}
+        <a class="btn btn-primary" href="/login">دخول</a>
+      </div>
+    </header>
+    <main class="content">
+      <section class="card banner-card">
+        <img class="banner" src="/picture.png" alt="">
+      </section>
+      <section class="card">
+        <h1>إدخال البيانات</h1>
+        ${messageBlock("ok", saved ? "تم الحفظ" : "")}
+        ${messageBlock("error", warn)}
+        ${entryForm(csrf, "/", name, note, nameError)}
+      </section>
+      <section class="card">
+        <h1>عرض البيانات</h1>
+        ${dataTable(notes, null)}
+      </section>
+    </main>
+  </div>`);
+}
+
+function loginPage(csrf, wrongPassword, username) {
+  return documentPage("تسجيل الدخول", "login-page", `
+  <p class="site-name">Hassan Awwad</p>
   <main class="login-card">
     <p class="brand-title">الموقع شغال</p>
     <p class="brand-en">The site is online.</p>
@@ -384,104 +661,157 @@ function loginPage(csrf, wrongPassword, username) {
       ${hidden(csrf)}
       <div class="field">
         <label for="username">اسم المستخدم</label>
-        <input id="username" name="username" type="text" maxlength="64" autocomplete="username" value="${escapeHtml(username)}">
+        <input id="username" name="username" type="text" maxlength="32" autocomplete="username" value="${escapeHtml(username)}">
       </div>
       <div class="field">
         <label for="password">كلمة المرور</label>
-        <input id="password" class="${passwordClass}" name="password" type="password" maxlength="64" autocomplete="current-password">
-        ${error}
+        <input id="password" class="${wrongPassword ? "invalid" : ""}" name="password" type="password" maxlength="64" autocomplete="current-password">
+        ${wrongPassword ? `<p class="error">كلمة المرور غير صحيحة</p>` : ""}
       </div>
       <button class="btn btn-primary btn-block" type="submit">دخول</button>
     </form>
-  </main>
-</body>
-</html>`;
+    <p><a href="/">العودة إلى البيانات</a></p>
+  </main>`);
 }
 
-function recordsPage(csrf, items, name, note, editId, nameError) {
-  const rows = items.length === 0
-    ? `<tr><td colspan="3">لا توجد صفوف بعد</td></tr>`
-    : items.map((item) => `<tr>
-      <td>${escapeHtml(item.name)}</td>
-      <td>${escapeHtml(item.note)}</td>
-      <td class="actions">
-        <form method="get" action="/">
-          <input type="hidden" name="edit" value="${escapeHtml(item.id)}">
-          <button class="btn btn-quiet" type="submit">تعديل</button>
-        </form>
-        <form method="post" action="/delete">
-          ${hidden(csrf)}
-          <input type="hidden" name="id" value="${escapeHtml(item.id)}">
-          <button class="btn btn-danger" type="submit">حذف</button>
-        </form>
-      </td>
-    </tr>`).join("");
-  const nameErrorHtml = nameError ? `<p class="error">${escapeHtml(nameError)}</p>` : "";
-  return `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>السجلات</title>
-  ${styles}
-</head>
-<body class="app-page">
-  <div class="app-shell">
-    <header class="topbar">
-      <div class="brand">
-        <p class="brand-title">الموقع شغال</p>
-        <p class="brand-en">The site is online.</p>
-      </div>
-      <form method="post" action="/logout" accept-charset="utf-8">
+function entryPage(user, csrf, name, note, nameError, saved, warn) {
+  return appPage("إدخال البيانات", user, csrf, `
+    <section class="card">
+      <h1>إدخال البيانات</h1>
+      ${messageBlock("ok", saved ? "تم الحفظ" : "")}
+      ${messageBlock("error", warn)}
+      ${entryForm(csrf, "/entry", name, note, nameError)}
+    </section>`);
+}
+
+function recordsPage(user, csrf, notes, edit, nameError) {
+  const actions = (item) => `<form method="get" action="/records">
+      <input type="hidden" name="edit" value="${escapeHtml(item.id)}">
+      <button class="btn btn-quiet" type="submit">تعديل</button>
+    </form>
+    <form method="post" action="/delete">
+      ${hidden(csrf)}
+      <input type="hidden" name="id" value="${escapeHtml(item.id)}">
+      <button class="btn btn-danger" type="submit">حذف</button>
+    </form>`;
+  const editor = edit ? `<section class="card">
+      <h1>تعديل</h1>
+      ${entryForm(csrf, "/records", edit.name, edit.note, nameError, edit.id)}
+    </section>` : "";
+  return appPage("السجلات", user, csrf, `
+    ${editor}
+    <section class="card">
+      <h1>السجلات</h1>
+      ${nameError && !edit ? messageBlock("error", nameError) : ""}
+      ${dataTable(notes, actions)}
+    </section>`);
+}
+
+function usersPage(user, csrf, errorText) {
+  return appPage("المستخدمون", user, csrf, `
+    <section class="card">
+      <h1>إنشاء مستخدم</h1>
+      <p>المستخدم الجديد يبدأ بإدخال البيانات فقط.</p>
+      ${messageBlock("error", errorText)}
+      <form method="post" action="/users" accept-charset="utf-8">
         ${hidden(csrf)}
-        <button class="btn btn-ghost" type="submit">تسجيل الخروج</button>
-      </form>
-    </header>
-    <main class="content">
-      <section class="card banner-card">
-        <img class="banner" src="/picture.png" alt="">
-      </section>
-      <section class="card">
-        <h1>السجلات</h1>
-        <form method="post" action="/save" accept-charset="utf-8">
-          ${hidden(csrf)}
-          <input type="hidden" name="id" value="${escapeHtml(editId)}">
-          <div class="field">
-            <label for="name">الاسم</label>
-            <input id="name" name="name" type="text" maxlength="120" value="${escapeHtml(name)}">
-            ${nameErrorHtml}
-          </div>
-          <div class="field">
-            <label for="note">الملاحظة</label>
-            <input id="note" name="note" type="text" maxlength="500" value="${escapeHtml(note)}">
-          </div>
-          <button class="btn btn-primary" type="submit">حفظ</button>
-        </form>
-      </section>
-      <section class="card">
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>الاسم</th>
-                <th>الملاحظة</th>
-                <th>إجراءات</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${rows}
-            </tbody>
-          </table>
+        <div class="field">
+          <label for="username">اسم المستخدم</label>
+          <input id="username" name="username" type="text" maxlength="32" autocomplete="off">
         </div>
-      </section>
-    </main>
-  </div>
-</body>
-</html>`;
+        <div class="field">
+          <label for="password">كلمة المرور</label>
+          <input id="password" name="password" type="text" maxlength="64" autocomplete="off">
+        </div>
+        <button class="btn btn-primary" type="submit">إنشاء</button>
+      </form>
+    </section>`);
+}
+
+function permissionChecks(user) {
+  const boxes = [
+    ["entry", "إدخال البيانات"],
+    ["records", "السجلات"],
+    ["users", "إنشاء المستخدمين"],
+    ["permissions", "الصلاحيات"],
+    ["activity", "سجل النشاط"],
+  ];
+  return `<div class="checks">
+    ${boxes.map(([key, label]) => `<label class="check">
+      <input type="checkbox" name="${key}" ${user[key] ? "checked" : ""}>
+      <span>${label}</span>
+    </label>`).join("")}
+  </div>`;
+}
+
+function permissionsPage(actor, csrf, users) {
+  const blocks = users.length === 0
+    ? `<p>لا يوجد مستخدمون بعد.</p>`
+    : users.map((user) => `<div class="user-block">
+      <h1>${escapeHtml(user.username)}</h1>
+      <form method="post" action="/permissions" accept-charset="utf-8">
+        ${hidden(csrf)}
+        <input type="hidden" name="username" value="${escapeHtml(user.username)}">
+        ${permissionChecks(user)}
+        <button class="btn btn-primary" type="submit">حفظ الصلاحيات</button>
+      </form>
+    </div>`).join("");
+  return appPage("الصلاحيات", actor, csrf, `
+    <section class="card">
+      <h1>الصلاحيات</h1>
+      <p>حساب developer يملك كل الصفحات. غيّر صلاحيات المستخدمين الآخرين من هنا.</p>
+      ${blocks}
+    </section>`);
+}
+
+function activityPage(user, csrf, activity) {
+  const rows = activity.length === 0
+    ? `<tr><td colspan="4">لا يوجد نشاط بعد</td></tr>`
+    : activity.map((item) => `<tr>
+      <td>${escapeHtml(formatWhen(item.at))}</td>
+      <td>${escapeHtml(item.person)}</td>
+      <td class="device">${escapeHtml(item.device)}</td>
+      <td>${escapeHtml(item.action)}</td>
+    </tr>`).join("");
+  return appPage("سجل النشاط", user, csrf, `
+    <section class="card">
+      <h1>سجل النشاط</h1>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>الوقت</th>
+              <th>الشخص</th>
+              <th>الجهاز</th>
+              <th>الإجراء</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </section>`);
+}
+
+function deniedPage(user, csrf, title) {
+  return appPage(title, user, csrf, `
+    <section class="card">
+      <h1>${escapeHtml(title)}</h1>
+      <p class="error">لا صلاحية لهذه الصفحة.</p>
+    </section>`);
+}
+
+function troublePage() {
+  return documentPage("تعذر الفتح", "login-page", `
+    <p class="site-name">Hassan Awwad</p>
+    <main class="login-card">
+      <h1>تعذر فتح الصفحة</h1>
+      <p>حاول مرة أخرى.</p>
+      <a class="btn btn-primary" href="/">البيانات</a>
+    </main>`);
 }
 
 function html(res, status, body, req, csrf, extraCookies = []) {
-  const cookies = [cookieValue("otc", csrf, req), ...extraCookies];
+  const cookies = [cookieValue("otc", csrf, req, SESSION_MS / 1000), ...extraCookies];
   send(res, status, body, { type: "text/html; charset=utf-8" }, cookies);
 }
 
@@ -489,13 +819,18 @@ function ensureCsrf(cookies) {
   return cookies.otc && /^[A-Za-z0-9_-]{20,}$/.test(cookies.otc) ? cookies.otc : newCsrf();
 }
 
+async function loadContext(username) {
+  const state = await readState();
+  return { state, user: username ? accountFrom(state, username) : null };
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
     const cookies = parseCookies(req.headers.cookie);
-    const authed = sessionValid(cookies.ots);
     const method = req.method ?? "GET";
+    const username = readSession(cookies.ots);
 
     if (method === "GET" && pathname === "/health") {
       send(res, 200, "ok", { type: "text/plain; charset=utf-8", cache: "no-store" });
@@ -503,23 +838,38 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === "GET" && pathname === "/picture.png") {
-      if (!authed) {
-        redirect(res, "/");
-        return;
-      }
-      const resolved = path.resolve(picturePath);
-      if (resolved !== picturePath) {
-        send(res, 404, "not found", { type: "text/plain; charset=utf-8" });
-        return;
-      }
       const file = await fs.readFile(picturePath);
       send(res, 200, file, { type: "image/png", cache: "public, max-age=3600" });
       return;
     }
 
+    if (method === "GET" && (pathname === "/" || pathname === "/save")) {
+      const csrf = ensureCsrf(cookies);
+      let state = emptyState();
+      let warn = "";
+      try {
+        state = await readState();
+      } catch (error) {
+        console.error(error);
+        warn = "تعذر قراءة البيانات المحفوظة";
+      }
+      const extra = [];
+      if (!cookies.oto && !warn) {
+        try {
+          await record(username || "زائر", deviceOf(req), "فتح التطبيق");
+          extra.push(cookieValue("oto", "1", req));
+        } catch (error) {
+          console.error(error);
+        }
+      }
+      const saved = url.searchParams.get("saved") === "1";
+      html(res, 200, publicPage(csrf, state.notes, "", "", "", saved, warn), req, csrf, extra);
+      return;
+    }
+
     if (method === "GET" && pathname === "/login") {
-      if (authed) {
-        redirect(res, "/");
+      if (username) {
+        redirect(res, "/records");
         return;
       }
       const csrf = ensureCsrf(cookies);
@@ -529,95 +879,293 @@ const server = http.createServer(async (req, res) => {
 
     if (method === "POST" && pathname === "/login") {
       const form = new URLSearchParams(await readBody(req));
-      if (!csrfMatches(cookies, form)) {
-        const csrf = newCsrf();
-        html(res, 403, loginPage(csrf, false, ""), req, csrf);
-        return;
-      }
-      const username = clip(form.get("username"), 64);
-      const password = String(form.get("password") ?? "");
-      if (!same(username, USERNAME) || !same(password, PASSWORD)) {
-        const csrf = newCsrf();
-        html(res, 200, loginPage(csrf, true, username), req, csrf);
-        return;
-      }
-      const csrf = newCsrf();
-      redirect(res, "/", [cookieValue("ots", signSession(), req), cookieValue("otc", csrf, req)]);
-      return;
-    }
-
-    if (method === "GET" && pathname === "/") {
       const csrf = ensureCsrf(cookies);
-      if (!authed) {
-        html(res, 200, loginPage(csrf, false, ""), req, csrf);
+      if (!csrfMatches(cookies, form)) {
+        const fresh = newCsrf();
+        html(res, 200, loginPage(fresh, false, ""), req, fresh);
         return;
       }
-      const items = await locked(() => readItems());
-      const editId = url.searchParams.get("edit") ?? "";
-      const editing = validId(editId) ? items.find((item) => item.id === editId) : undefined;
-      html(res, 200, recordsPage(
-        csrf,
-        items,
-        editing?.name ?? "",
-        editing?.note ?? "",
-        editing?.id ?? "",
-        null,
-      ), req, csrf);
+      const name = clip(form.get("username"), 32);
+      const password = String(form.get("password") ?? "");
+      let account = null;
+      if (same(name, DEVELOPER) && same(password, DEVELOPER_PASSWORD)) {
+        account = developerAccount();
+      } else {
+        try {
+          const state = await readState();
+          const user = state.users.find((item) => item.username === name);
+          if (user && passwordMatches(password, user.passwordHash)) account = user;
+        } catch (error) {
+          console.error(error);
+        }
+      }
+      if (!account) {
+        const fresh = newCsrf();
+        html(res, 200, loginPage(fresh, true, name), req, fresh);
+        return;
+      }
+      try {
+        await record(account.username, deviceOf(req), "تسجيل الدخول");
+      } catch (error) {
+        console.error(error);
+      }
+      const next = can(account, "records") ? "/records" : "/entry";
+      redirect(res, next, [cookieValue("ots", signSession(account.username), req, SESSION_MS / 1000)]);
       return;
     }
 
-    if ((pathname === "/save" || pathname === "/delete" || pathname === "/logout") && method === "POST") {
-      if (!authed) {
-        redirect(res, "/");
-        return;
-      }
+    if (method === "POST" && pathname === "/logout") {
+      redirect(res, "/", [clearCookie("ots", req)]);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/save") {
       const form = new URLSearchParams(await readBody(req));
-      if (!csrfMatches(cookies, form)) {
-        send(res, 403, "forbidden", { type: "text/plain; charset=utf-8" });
-        return;
-      }
-      if (pathname === "/logout") {
-        redirect(res, "/login", [clearCookie("ots", req)]);
-        return;
-      }
-      if (pathname === "/delete") {
-        const id = form.get("id")?.toString() ?? "";
-        await locked(async () => {
-          const items = await readItems();
-          await writeItems(items.filter((item) => item.id !== id));
-        });
-        redirect(res, "/");
-        return;
-      }
+      const csrf = ensureCsrf(cookies);
+      const next = form.get("next")?.toString() === "/entry" || form.get("next")?.toString() === "/records"
+        ? form.get("next").toString()
+        : "/";
       const id = form.get("id")?.toString() ?? "";
       const name = clip(form.get("name"), 120);
       const note = clip(form.get("note"), 500);
-      if (name.length === 0) {
-        const items = await locked(() => readItems());
-        const csrf = ensureCsrf(cookies);
-        html(res, 200, recordsPage(csrf, items, name, note, validId(id) ? id : "", "أدخل الاسم"), req, csrf);
+      const showFailure = async (status, message) => {
+        let notes = [];
+        let user = null;
+        try {
+          const context = await loadContext(username);
+          notes = context.state.notes;
+          user = context.user;
+        } catch (error) {
+          console.error(error);
+        }
+        if (next === "/" || !user) {
+          html(res, status, publicPage(csrf, notes, name, note, message, false, ""), req, csrf);
+          return;
+        }
+        if (next === "/records" && can(user, "records")) {
+          const edit = validId(id) ? { id, name, note } : null;
+          html(res, status, recordsPage(user, csrf, notes, edit, message), req, csrf);
+          return;
+        }
+        html(res, status, entryPage(user, csrf, name, note, message, false, ""), req, csrf);
+      };
+      if (!csrfMatches(cookies, form)) {
+        await showFailure(200, "أعِد المحاولة");
         return;
       }
-      await locked(async () => {
-        const items = await readItems();
-        const existing = validId(id) ? items.find((item) => item.id === id) : undefined;
-        if (existing) {
-          existing.name = name;
-          existing.note = note;
-        } else {
-          items.push({ id: crypto.randomBytes(16).toString("hex"), name, note });
-        }
-        await writeItems(items);
-      });
-      redirect(res, "/");
+      if (name.length === 0) {
+        await showFailure(200, "أدخل الاسم");
+        return;
+      }
+      let editing = false;
+      try {
+        await locked(async () => {
+          const state = await readState();
+          const user = username ? accountFrom(state, username) : null;
+          const existing = validId(id) ? state.notes.find((item) => item.id === id) : undefined;
+          if (existing) {
+            if (!can(user, "records")) {
+              const error = new Error("forbidden");
+              error.status = 403;
+              throw error;
+            }
+            existing.name = name;
+            existing.note = note;
+            editing = true;
+            addActivity(state, user.username, deviceOf(req), `تعديل: ${name}`);
+          } else {
+            state.notes.push({ id: crypto.randomBytes(16).toString("hex"), name, note });
+            addActivity(state, user?.username || name, deviceOf(req), `حفظ: ${name}`);
+          }
+          await writeState(state);
+        });
+      } catch (error) {
+        console.error(error);
+        await showFailure(200, error?.status === 403 ? "لا صلاحية لهذه الصفحة." : "تعذر الحفظ");
+        return;
+      }
+      const dest = editing ? "/records" : `${next}?saved=1`;
+      redirect(res, dest);
       return;
     }
 
-    send(res, 404, "not found", { type: "text/plain; charset=utf-8" });
+    if (!username) {
+      redirect(res, "/login");
+      return;
+    }
+
+    let context;
+    try {
+      context = await loadContext(username);
+    } catch (error) {
+      console.error(error);
+      html(res, 200, troublePage(), req, ensureCsrf(cookies));
+      return;
+    }
+    const { state, user } = context;
+    if (!user) {
+      redirect(res, "/login", [clearCookie("ots", req)]);
+      return;
+    }
+    const csrf = ensureCsrf(cookies);
+
+    if (method === "GET" && pathname === "/entry") {
+      if (!can(user, "entry")) {
+        html(res, 200, deniedPage(user, csrf, "إدخال البيانات"), req, csrf);
+        return;
+      }
+      const saved = url.searchParams.get("saved") === "1";
+      html(res, 200, entryPage(user, csrf, "", "", "", saved, ""), req, csrf);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/records") {
+      if (!can(user, "records")) {
+        html(res, 200, deniedPage(user, csrf, "السجلات"), req, csrf);
+        return;
+      }
+      const editId = url.searchParams.get("edit") ?? "";
+      const edit = validId(editId) ? state.notes.find((item) => item.id === editId) : undefined;
+      html(res, 200, recordsPage(user, csrf, state.notes, edit, ""), req, csrf);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/delete") {
+      const form = new URLSearchParams(await readBody(req));
+      if (!csrfMatches(cookies, form) || !can(user, "records")) {
+        html(res, 200, deniedPage(user, csrf, "السجلات"), req, csrf);
+        return;
+      }
+      const id = form.get("id")?.toString() ?? "";
+      try {
+        await locked(async () => {
+          const fresh = await readState();
+          const item = fresh.notes.find((note) => note.id === id);
+          fresh.notes = fresh.notes.filter((note) => note.id !== id);
+          if (item) addActivity(fresh, user.username, deviceOf(req), `حذف: ${item.name}`);
+          await writeState(fresh);
+        });
+      } catch (error) {
+        console.error(error);
+        html(res, 200, recordsPage(user, csrf, state.notes, null, "تعذر الحذف"), req, csrf);
+        return;
+      }
+      redirect(res, "/records");
+      return;
+    }
+
+    if (pathname === "/users") {
+      if (!can(user, "users")) {
+        html(res, 200, deniedPage(user, csrf, "المستخدمون"), req, csrf);
+        return;
+      }
+      if (method === "GET") {
+        html(res, 200, usersPage(user, csrf, ""), req, csrf);
+        return;
+      }
+      if (method === "POST") {
+        const form = new URLSearchParams(await readBody(req));
+        if (!csrfMatches(cookies, form)) {
+          html(res, 200, usersPage(user, csrf, "أعِد المحاولة"), req, csrf);
+          return;
+        }
+        const newName = clip(form.get("username"), 32);
+        const newPassword = String(form.get("password") ?? "");
+        if (!validUsername(newName)) {
+          html(res, 200, usersPage(user, csrf, "اسم المستخدم غير مناسب"), req, csrf);
+          return;
+        }
+        if (newPassword.length < 4) {
+          html(res, 200, usersPage(user, csrf, "أدخل كلمة مرور من 4 أحرف على الأقل"), req, csrf);
+          return;
+        }
+        try {
+          await locked(async () => {
+            const fresh = await readState();
+            if (fresh.users.some((item) => item.username === newName)) {
+              const error = new Error("duplicate");
+              error.code = "duplicate";
+              throw error;
+            }
+            fresh.users.push({
+              username: newName,
+              passwordHash: hashPassword(newPassword),
+              entry: true,
+              records: false,
+              users: false,
+              permissions: false,
+              activity: false,
+            });
+            addActivity(fresh, user.username, deviceOf(req), `إنشاء مستخدم: ${newName}`);
+            await writeState(fresh);
+          });
+        } catch (error) {
+          console.error(error);
+          const message = error?.code === "duplicate" ? "اسم المستخدم موجود" : "تعذر إنشاء المستخدم";
+          html(res, 200, usersPage(user, csrf, message), req, csrf);
+          return;
+        }
+        redirect(res, "/users");
+        return;
+      }
+    }
+
+    if (pathname === "/permissions") {
+      if (!can(user, "permissions")) {
+        html(res, 200, deniedPage(user, csrf, "الصلاحيات"), req, csrf);
+        return;
+      }
+      if (method === "GET") {
+        html(res, 200, permissionsPage(user, csrf, state.users), req, csrf);
+        return;
+      }
+      if (method === "POST") {
+        const form = new URLSearchParams(await readBody(req));
+        if (!csrfMatches(cookies, form)) {
+          html(res, 200, permissionsPage(user, csrf, state.users), req, csrf);
+          return;
+        }
+        const targetName = clip(form.get("username"), 32);
+        try {
+          await locked(async () => {
+            const fresh = await readState();
+            const target = fresh.users.find((item) => item.username === targetName);
+            if (!target) return;
+            for (const key of permissionKeys) target[key] = form.get(key) != null;
+            if (!target.entry && !target.records && !target.users && !target.permissions && !target.activity) {
+              target.entry = true;
+            }
+            addActivity(fresh, user.username, deviceOf(req), `تغيير صلاحية: ${target.username}`);
+            await writeState(fresh);
+          });
+        } catch (error) {
+          console.error(error);
+          html(res, 200, troublePage(), req, csrf);
+          return;
+        }
+        redirect(res, "/permissions");
+        return;
+      }
+    }
+
+    if (method === "GET" && pathname === "/activity") {
+      if (!can(user, "activity")) {
+        html(res, 200, deniedPage(user, csrf, "سجل النشاط"), req, csrf);
+        return;
+      }
+      html(res, 200, activityPage(user, csrf, state.activity), req, csrf);
+      return;
+    }
+
+    html(res, 200, troublePage(), req, csrf);
   } catch (error) {
     const status = error && error.status === 413 ? 413 : 500;
     if (status === 500) console.error(error);
-    send(res, status, status === 413 ? "too large" : "error", { type: "text/plain; charset=utf-8" });
+    if (status === 413) {
+      send(res, 413, "too large", { type: "text/plain; charset=utf-8" });
+      return;
+    }
+    send(res, 200, troublePage(), { type: "text/html; charset=utf-8" });
   }
 });
 
