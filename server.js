@@ -12,11 +12,13 @@ const MAX_BODY = 32_000;
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const picturePath = path.resolve(root, "picture.png");
-const dataDir = process.env.DATA_DIR
-  ? path.resolve(process.env.DATA_DIR)
-  : path.resolve(root, "data");
-const recordsPath = path.join(dataDir, "records.json");
 const signingKey = crypto.createHash("sha256").update("online-notes-demo-login").digest();
+
+// Render's free disk is wiped on sleep and redeploy. Notes live in a hosted
+// key-value store instead. NOTES_APP_KEY overrides the key when one is set.
+const notesAppKey = process.env.NOTES_APP_KEY || "jwsu44md";
+const notesChunkSize = 160;
+const notesStoreRoot = "https://keyvalue.immanuel.co/api/KeyVal";
 
 const portText = process.env.PORT;
 const parsedPort = Number(portText);
@@ -114,34 +116,68 @@ function locked(work) {
   return run;
 }
 
+function notesStoreError(action, status) {
+  const error = new Error(`notes store ${action} failed: ${status}`);
+  error.status = 502;
+  return error;
+}
+
+async function notesGet(name) {
+  const response = await fetch(`${notesStoreRoot}/GetValue/${notesAppKey}/${encodeURIComponent(name)}`, {
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw notesStoreError("read", response.status);
+  const text = await response.text();
+  if (!text.trim()) return "";
+  const parsed = JSON.parse(text);
+  return typeof parsed === "string" ? parsed : "";
+}
+
+async function notesSet(name, value) {
+  if (value.length > notesChunkSize) throw new Error("notes chunk is too large");
+  const response = await fetch(
+    `${notesStoreRoot}/UpdateValue/${notesAppKey}/${encodeURIComponent(name)}/${value}`,
+    { method: "POST", signal: AbortSignal.timeout(20000) },
+  );
+  const body = await response.text();
+  if (!response.ok || body.trim() !== "true") throw notesStoreError("write", response.status);
+}
+
+function normalizeItems(parsed) {
+  if (!Array.isArray(parsed)) throw new Error("notes store returned an unexpected shape");
+  return parsed
+    .filter((item) => item && typeof item.id === "string" && typeof item.name === "string" && typeof item.note === "string")
+    .map((item) => ({ id: item.id, name: item.name, note: item.note }));
+}
+
 async function readItems() {
-  try {
-    const text = await fs.readFile(recordsPath, "utf8");
-    const parsed = JSON.parse(text);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item) => item && typeof item.id === "string" && typeof item.name === "string" && typeof item.note === "string")
-      .map((item) => ({ id: item.id, name: item.name, note: item.note }));
-  } catch (error) {
-    if (error && (error.code === "ENOENT" || error instanceof SyntaxError)) return [];
-    throw error;
+  const countText = await notesGet("notes-count");
+  if (!countText) return [];
+  const count = Number(countText);
+  if (!Number.isInteger(count) || count < 1 || count > 400) {
+    throw new Error("notes store count is invalid");
   }
+  let encoded = "";
+  for (let index = 0; index < count; index += 1) {
+    const part = await notesGet(`notes-${index}`);
+    if (!part) throw new Error("notes store chunk is missing");
+    encoded += part;
+  }
+  return normalizeItems(JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")));
 }
 
 async function writeItems(items) {
-  await fs.mkdir(dataDir, { recursive: true });
-  const temp = `${recordsPath}.${process.pid}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(items, null, 2), "utf8");
-  try {
-    await fs.rename(temp, recordsPath);
-  } catch (error) {
-    if (error && (error.code === "EEXIST" || error.code === "EPERM")) {
-      await fs.rm(recordsPath, { force: true });
-      await fs.rename(temp, recordsPath);
-      return;
-    }
-    throw error;
+  const encoded = Buffer.from(JSON.stringify(items), "utf8").toString("base64url");
+  const chunks = [];
+  for (let index = 0; index < encoded.length; index += notesChunkSize) {
+    chunks.push(encoded.slice(index, index + notesChunkSize));
   }
+  if (chunks.length === 0) chunks.push(Buffer.from("[]", "utf8").toString("base64url"));
+  if (chunks.length > 400) throw new Error("notes store is full");
+  for (let index = 0; index < chunks.length; index += 1) {
+    await notesSet(`notes-${index}`, chunks[index]);
+  }
+  await notesSet("notes-count", String(chunks.length));
 }
 
 function validId(id) {
